@@ -2,14 +2,18 @@ name: Summary Bot
 
 # Issue / PR が開かれたら、内容を要約したポエムをコメントする。
 #
-# LLM は Google AI Studio の Gemini API（Flash 系は無料枠）を使う。
-# 以前は actions/ai-inference + GitHub Models だったが、GitHub Models が廃止過程
-# （scheduled retirement brownout）に入り 410 を返すようになり、本ジョブは 2026-08 以降
-# 何も投稿しない死んだ状態だった（Issue #152）。actions/ai-inference@v1 自体も
-# provider が Copilot CLI 専用へ移行しており、runner 上に認証済み Copilot CLI を
-# 要求するため代替にならない。よって API を直接叩く形に変更した。
+# LLM は OpenRouter の無料モデル（ID 末尾 `:free`）を OpenAI 互換の chat completions API で使う。
+# 経緯: GitHub Models の廃止（Issue #152）で Google AI Studio の Gemini API に移したが、
+# Gemini API がプリペイドクレジット枯渇で 402 を返すようになり要約が投稿されなくなった。
+# PR-Agent（pr_agent.yml、PR #162）と同じく OpenRouter の無料モデルへ切り替えた。
 #
-# 必要な secret: GEMINI_API_KEY（Qodo pr-agent と共用）
+# モデルは pr_agent.yml の config.model / config.fallback_models と揃える。実在は認証不要の一覧 API で確認できる:
+#   curl -s https://openrouter.ai/api/v1/models | jq -r '.data[].id | select(endswith(":free"))'
+# `models` 配列は先頭から順に試す fallback（無料モデルの 429・障害対策）。chat completions での指定:
+#   https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request.md （request の models）
+#   https://openrouter.ai/docs/guides/routing/model-fallbacks.md
+#
+# 必要な secret: OPENROUTER_KEY（pr_agent.yml と共用）
 
 on:
   issues:
@@ -39,15 +43,15 @@ jobs:
       - name: Generate poem summary
         id: ai
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_KEY: ${{ secrets.OPENROUTER_KEY }}
           # ${{ }} を run: の中へ直接展開するとスクリプトインジェクションになるため env 経由で渡す
           TITLE: ${{ github.event.issue.title || github.event.pull_request.title }}
           BODY: ${{ github.event.issue.body || github.event.pull_request.body }}
         run: |
           set -euo pipefail
 
-          if [ -z "${GEMINI_API_KEY:-}" ]; then
-            echo "::error::GEMINI_API_KEY secret is not set" >&2
+          if [ -z "${OPENROUTER_KEY:-}" ]; then
+            echo "::error::OPENROUTER_KEY secret is not set" >&2
             exit 1
           fi
 
@@ -75,32 +79,45 @@ jobs:
             --arg title "$TITLE" \
             --arg body "${BODY:-}" \
             '{
-               system_instruction: { parts: [ { text: $system } ] },
-               contents: [ { parts: [ {
-                 text: ("タイトル: " + $title + "\n\n本文:\n" + $body[0:8000])
-               } ] } ],
-               generationConfig: { maxOutputTokens: 1024 }
+               models: [
+                 "nvidia/nemotron-3-ultra-550b-a55b:free",
+                 "google/gemma-4-31b-it:free",
+                 "meta/muse-ember-1.1:free"
+               ],
+               messages: [
+                 { role: "system", content: $system },
+                 { role: "user",
+                   content: ("タイトル: " + $title + "\n\n本文:\n" + $body[0:8000]) }
+               ],
+               max_tokens: 4096
              }' > request.json
 
-          # gemini-3.7-flash は thinking にトークンを使うため maxOutputTokens に余裕を持たせる
-          # （2.5-flash は 300 だと finishReason=MAX_TOKENS で途中で切れることを実測済み）
+          # 推論（reasoning）モデルは思考にもトークンを使うため max_tokens に余裕を持たせる
           HTTP_CODE=$(curl -sS -o response.json -w '%{http_code}' \
-            --connect-timeout 10 --max-time 120 --retry 2 --retry-connrefused \
-            -X POST "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.7-flash:generateContent?key=${GEMINI_API_KEY}" \
+            --connect-timeout 10 --max-time 180 --retry 2 --retry-connrefused \
+            -X POST "https://openrouter.ai/api/v1/chat/completions" \
+            -H "Authorization: Bearer ${OPENROUTER_KEY}" \
             -H 'Content-Type: application/json' \
             --data @request.json)
 
           if [ "$HTTP_CODE" != "200" ]; then
-            echo "::error::Gemini API returned HTTP ${HTTP_CODE}" >&2
+            echo "::error::OpenRouter API returned HTTP ${HTTP_CODE}" >&2
             jq -r '.error.message // "no error message"' response.json >&2
             exit 1
           fi
 
-          FINISH=$(jq -r '.candidates[0].finishReason // "UNKNOWN"' response.json)
-          jq -r '.candidates[0].content.parts[0].text // ""' response.json > poem.txt
+          # OpenRouter は 200 でも本文に error を返すことがある（上流プロバイダのエラー）
+          if jq -e '.error' response.json > /dev/null; then
+            echo "::error::OpenRouter returned an error: $(jq -r '.error.message // "unknown"' response.json)" >&2
+            exit 1
+          fi
 
-          if [ "$FINISH" != "STOP" ] || [ ! -s poem.txt ]; then
-            echo "::error::unusable response (finishReason=${FINISH}, bytes=$(wc -c < poem.txt))" >&2
+          echo "model used: $(jq -r '.model // "unknown"' response.json)"
+          FINISH=$(jq -r '.choices[0].finish_reason // "UNKNOWN"' response.json)
+          jq -r '.choices[0].message.content // ""' response.json > poem.txt
+
+          if [ "$FINISH" != "stop" ] || [ ! -s poem.txt ]; then
+            echo "::error::unusable response (finish_reason=${FINISH}, bytes=$(wc -c < poem.txt))" >&2
             exit 1
           fi
 

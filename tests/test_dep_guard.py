@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,6 +16,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src.hooks import dep_guard  # noqa: E402
+
+
+def _recent_pushed_at(days_ago: int = 1) -> str:
+    """実行時点から days_ago 日前の pushed_at を GitHub API と同じ書式で返す。
+
+    固定日付だと MAX_COMMIT_AGE_DAYS を過ぎた時点で「新しいリポ」の前提が崩れて
+    テストが落ちる（2026-04-01 固定で 180 日を超えた時限バグ）ため、現在時刻から相対で作る。
+    """
+    dt = datetime.now(timezone.utc) - timedelta(days=days_ago)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # ---------- extract_packages ----------
@@ -195,7 +206,7 @@ def test_check_npm_pass(monkeypatch):
                         }
                     },
                 },
-                "api.github.com": {"pushed_at": "2026-04-01T00:00:00Z"},
+                "api.github.com": {"pushed_at": _recent_pushed_at()},
             }
         ),
     )
