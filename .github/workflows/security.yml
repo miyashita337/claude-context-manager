@@ -22,7 +22,7 @@ jobs:
         fetch-depth: 0  # 全履歴を取得（gitleaks用）
 
     - name: Run Gitleaks
-      uses: gitleaks/gitleaks-action@v2
+      uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7  # v2.3.9（secrets を渡すため SHA 固定）
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
